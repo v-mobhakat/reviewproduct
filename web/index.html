@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Review Report Agent</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Animated background -->
+  <div class="bg-aurora">
+    <div class="blob blob-1"></div>
+    <div class="blob blob-2"></div>
+    <div class="blob blob-3"></div>
+    <div class="grid-overlay"></div>
+  </div>
+
+  <div class="app">
+    <!-- Sidebar -->
+    <aside class="sidebar glass">
+      <div class="brand">
+        <div class="brand-icon">📊</div>
+        <div>
+          <div class="brand-name">Review Report</div>
+          <div class="brand-sub">Product Review Analyzer</div>
+        </div>
+      </div>
+
+      <div class="section-label">LLM Model</div>
+      <div class="select-wrap">
+        <select id="model-select"></select>
+      </div>
+
+      <div class="section-label">How it works</div>
+      <div class="steps">
+        <div class="step"><span class="step-num">1</span> Paste a product URL</div>
+        <div class="step"><span class="step-num">2</span> Agent scrapes reviews</div>
+        <div class="step"><span class="step-num">3</span> LLM analyzes sentiment</div>
+        <div class="step"><span class="step-num">4</span> Charts + JSON report saved</div>
+      </div>
+
+      <div class="spacer"></div>
+
+      <div class="footnote">
+        Works best with public product pages (Amazon, Flipkart, Shopify stores, etc.).
+      </div>
+    </aside>
+
+    <!-- Main content -->
+    <main class="main">
+      <!-- Input section -->
+      <section class="input-card glass" id="input-section">
+        <h1>Analyze Product Reviews <span class="gradient-text">Instantly</span></h1>
+        <p class="subtitle">Paste a product URL from any shopping website. The agent will scrape reviews, analyze sentiment, and generate a visual report.</p>
+        <form id="url-form">
+          <div class="url-row">
+            <input type="url" id="url-input" placeholder="https://www.amazon.com/dp/B0..." required />
+            <button type="submit" id="submit-btn" class="btn btn-primary">
+              <span class="btn-text">Analyze</span>
+              <span class="btn-spinner" hidden>
+                <svg class="spinner" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" fill="none" stroke-dasharray="31.4" stroke-linecap="round"><animateTransform attributeName="transform" type="rotate" dur="0.8s" from="0 12 12" to="360 12 12" repeatCount="indefinite"/></circle></svg>
+              </span>
+            </button>
+          </div>
+        </form>
+        <div class="example-urls">
+          Try: <button class="chip" data-url="https://www.amazon.com/dp/B0CHX3QBCH">Amazon Echo</button>
+          <button class="chip" data-url="https://www.amazon.com/dp/B09V3KXJPB">Kindle</button>
+        </div>
+      </section>
+
+      <!-- Progress -->
+      <section class="progress-card glass" id="progress-section" hidden>
+        <button class="back-btn" id="progress-back">← Back</button>
+        <div class="progress-header">
+          <div class="progress-spinner">
+            <svg class="spinner big" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="2.5" fill="none" stroke-dasharray="31.4" stroke-linecap="round"><animateTransform attributeName="transform" type="rotate" dur="0.8s" from="0 12 12" to="360 12 12" repeatCount="indefinite"/></circle></svg>
+          </div>
+          <div>
+            <h2 id="progress-title">Analyzing…</h2>
+            <p id="progress-sub" class="text-dim">Scraping reviews and running LLM analysis. This may take 15-30 seconds.</p>
+          </div>
+        </div>
+        <div class="progress-steps" id="progress-steps">
+          <div class="p-step active">🔍 Scraping page…</div>
+          <div class="p-step">🤖 Analyzing with LLM…</div>
+          <div class="p-step">📊 Generating charts…</div>
+          <div class="p-step">💾 Saving report…</div>
+        </div>
+      </section>
+
+      <!-- Product confirmation (multi-product pages) -->
+      <section class="confirm-card glass" id="confirm-section" hidden>
+        <button class="back-btn" id="confirm-back">← Back</button>
+        <div class="confirm-icon">🔍</div>
+        <h2>Multiple products found</h2>
+        <p class="text-dim">The page contains several products. Please select the one you want to analyze:</p>
+        <div class="product-list" id="product-list"></div>
+      </section>
+
+      <!-- Error -->
+      <section class="error-card glass" id="error-section" hidden>
+        <button class="back-btn" id="error-back">← Back</button>
+        <div class="error-icon">❌</div>
+        <h2>Something went wrong</h2>
+        <p id="error-message"></p>
+        <button class="btn btn-ghost" id="error-retry">Try Again</button>
+      </section>
+
+      <!-- Results -->
+      <section class="results" id="results-section" hidden>
+        <!-- Back + Summary header -->
+        <div class="result-header glass">
+          <button class="back-btn" id="results-back">← Back</button>
+          <div class="result-product">
+            <h2 id="result-product-name"></h2>
+            <div class="result-meta">
+              <span class="badge" id="result-review-count"></span>
+              <span class="badge" id="result-model-badge"></span>
+              <span class="badge warning" id="result-low-sample" hidden>⚠️ Low Sample</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sentiment summary -->
+        <div class="sentiment-cards">
+          <div class="sentiment-card glass positive">
+            <div class="sentiment-emoji">😊</div>
+            <div class="sentiment-count" id="s-positive">0</div>
+            <div class="sentiment-label">Positive</div>
+          </div>
+          <div class="sentiment-card glass neutral">
+            <div class="sentiment-emoji">😐</div>
+            <div class="sentiment-count" id="s-neutral">0</div>
+            <div class="sentiment-label">Neutral</div>
+          </div>
+          <div class="sentiment-card glass negative">
+            <div class="sentiment-emoji">😞</div>
+            <div class="sentiment-count" id="s-negative">0</div>
+            <div class="sentiment-label">Negative</div>
+          </div>
+        </div>
+
+        <!-- Demographics -->
+        <div class="demo-section">
+          <h3 class="section-heading">👥 Reviewer Demographics (Inferred)</h3>
+          <div class="demo-grid">
+            <div class="demo-card glass">
+              <h4>🌍 Region</h4>
+              <ul id="demo-region"></ul>
+            </div>
+            <div class="demo-card glass">
+              <h4>👤 Gender</h4>
+              <ul id="demo-gender"></ul>
+            </div>
+            <div class="demo-card glass">
+              <h4>🎂 Age Group</h4>
+              <ul id="demo-age"></ul>
+            </div>
+          </div>
+        </div>
+
+        <!-- Price verdict -->
+        <div class="verdict-card glass" id="verdict-section">
+          <h3>💰 Is the Price Justified?</h3>
+          <div class="verdict-row">
+            <span class="verdict-badge" id="verdict-badge">—</span>
+            <p id="verdict-text">Not enough data</p>
+          </div>
+          <p class="text-dim verdict-note">Based solely on what reviewers said about value / price — no external data used.</p>
+        </div>
+
+        <!-- Executive summary -->
+        <div class="summary-card glass">
+          <h3>📋 Executive Summary</h3>
+          <p id="executive-summary"></p>
+        </div>
+
+        <!-- Praised & Complaints -->
+        <div class="two-col">
+          <div class="list-card glass">
+            <h3>✅ Top Praised</h3>
+            <ul id="top-praised"></ul>
+          </div>
+          <div class="list-card glass">
+            <h3>❌ Top Complaints</h3>
+            <ul id="top-complaints"></ul>
+          </div>
+        </div>
+
+        <!-- Verbatim quotes -->
+        <div class="two-col">
+          <div class="list-card glass">
+            <h3>💬 Positive Quotes</h3>
+            <ul id="quotes-positive" class="quotes"></ul>
+          </div>
+          <div class="list-card glass">
+            <h3>💬 Negative Quotes</h3>
+            <ul id="quotes-negative" class="quotes"></ul>
+          </div>
+        </div>
+
+        <!-- Charts -->
+        <div class="charts-grid" id="charts-grid"></div>
+
+        <!-- Actions -->
+        <div class="actions">
+          <button class="btn btn-ghost" id="new-analysis">🔄 New Analysis</button>
+          <span class="text-dim" id="report-path"></span>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

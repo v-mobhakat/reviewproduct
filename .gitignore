@@ -1,0 +1,39 @@
+# ---- Secrets ----
+.env
+.env.*
+!.env.example
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# ---- Virtual envs ----
+.venv/
+venv/
+
+# ---- Dependencies (never push) ----
+node_modules/
+*.lock
+uv.lock
+
+# ---- Reports (generated output) ----
+reports/
+
+# ---- IDE ----
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# ---- Reports (generated at runtime) ----
+reports/
+
+# ---- Misc ----
+*.log
+.pytest_cache/
+.mypy_cache/
