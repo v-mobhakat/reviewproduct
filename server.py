@@ -10,6 +10,7 @@ Exposes:
 from __future__ import annotations
 
 import base64
+import time
 import traceback
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
 from review_report_agent.client import AVAILABLE_MODELS, default_model
+from review_report_agent.agentinsight_tracer import trace_request_sync
 
 PKG_DIR = Path(__file__).resolve().parent
 WEB_DIR = PKG_DIR / "web"
@@ -68,43 +70,63 @@ def scrape_url(req: ScrapeRequest) -> dict:
     """Scrape a URL and detect single product vs. multi-product listing."""
     from review_report_agent.scraper import scrape_products
 
-    try:
-        data = scrape_products(req.url)
+    with trace_request_sync("/api/scrape", req.url, "Review Scraper Agent") as collector:
+        try:
+            collector.add_thought("Detecting page type: single product vs listing", action="classify_url")
+            
+            start = time.time()
+            data = scrape_products(req.url)
+            scrape_ms = (time.time() - start) * 1000
 
-        if data["is_product_page"]:
-            # Single product page — return it directly
-            sr = data["scrape_result"]
-            return {
-                "type": "single",
-                "product_name": sr["product_name"] or "Unknown Product",
-                "review_count": len(sr["reviews"]),
-                "found": sr["found"],
-                "products": data["products"],
-            }
+            if data["is_product_page"]:
+                sr = data["scrape_result"]
+                review_count = len(sr["reviews"])
+                collector.add_tool_call(
+                    "web_scraper",
+                    {"url": req.url, "type": "product_page"},
+                    {"product_name": sr["product_name"], "reviews_found": review_count},
+                    duration_ms=scrape_ms,
+                )
+                collector.add_thought(f"Found single product with {review_count} reviews", action="result")
+                return {
+                    "type": "single",
+                    "product_name": sr["product_name"] or "Unknown Product",
+                    "review_count": review_count,
+                    "found": sr["found"],
+                    "products": data["products"],
+                }
 
-        products = data["products"]
-        if not products:
-            # No products detected at all
+            products = data["products"]
+            collector.add_tool_call(
+                "web_scraper",
+                {"url": req.url, "type": "listing_page"},
+                {"products_found": len(products)},
+                duration_ms=scrape_ms,
+            )
+
+            if not products:
+                collector.add_thought("No products detected on page", action="result")
+                return {
+                    "type": "none",
+                    "product_name": "",
+                    "review_count": 0,
+                    "found": False,
+                    "products": [],
+                }
+
+            collector.add_thought(f"Found {len(products)} products on listing page", action="result")
             return {
-                "type": "none",
+                "type": "multiple",
                 "product_name": "",
                 "review_count": 0,
                 "found": False,
-                "products": [],
+                "products": products,
             }
 
-        # Multiple products on the page
-        return {
-            "type": "multiple",
-            "product_name": "",
-            "review_count": 0,
-            "found": False,
-            "products": products,
-        }
-
-    except Exception as exc:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except Exception as exc:
+            collector.set_error(str(exc))
+            traceback.print_exc()
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/analyze", response_model=AnalyzeResponse)
@@ -122,63 +144,96 @@ def analyze_product(req: AnalyzeRequest) -> AnalyzeResponse:
 
     import tempfile
 
-    try:
-        # Scrape
-        data = scrape(req.url)
-        product_name = data["product_name"] or "Unknown Product"
-        reviews = data["reviews"]
+    with trace_request_sync("/api/analyze", req.url, "Sentiment Analyzer Agent") as collector:
+        try:
+            # Scrape
+            collector.add_thought("Scraping product page for reviews", action="scrape")
+            start = time.time()
+            data = scrape(req.url)
+            scrape_ms = (time.time() - start) * 1000
+            product_name = data["product_name"] or "Unknown Product"
+            reviews = data["reviews"]
+            collector.add_tool_call(
+                "web_scraper",
+                {"url": req.url},
+                {"product_name": product_name, "reviews_found": len(reviews)},
+                duration_ms=scrape_ms,
+            )
 
-        # Analyze
-        result = analyze(product_name, reviews, model=req.model)
+            # Analyze
+            collector.add_thought(f"Analyzing {len(reviews)} reviews with LLM ({req.model})", action="llm_analyze")
+            start = time.time()
+            result = analyze(product_name, reviews, model=req.model)
+            analyze_ms = (time.time() - start) * 1000
+            
+            tokens_est = {"prompt_tokens": len(reviews) * 50, "completion_tokens": 500, "total_tokens": len(reviews) * 50 + 500}
+            collector.record_llm_call(
+                f"Analyze {len(reviews)} reviews for: {product_name}",
+                result.get("executive_summary", ""),
+                tokens_est,
+                analyze_ms,
+            )
 
-        # Charts
-        tmp = Path(tempfile.mkdtemp(prefix="review_charts_"))
-        chart_paths: list[Path] = []
+            # Charts
+            collector.add_thought("Generating visualization charts", action="chart_generation")
+            start = time.time()
+            tmp = Path(tempfile.mkdtemp(prefix="review_charts_"))
+            chart_paths: list[Path] = []
 
-        p = plot_sentiment_pie(result["sentiment"], len(reviews), tmp / "sentiment_pie.png")
-        chart_paths.append(p)
-
-        p = plot_rating_bar(None, len(reviews), tmp / "rating_bar.png")
-        if p:
+            p = plot_sentiment_pie(result["sentiment"], len(reviews), tmp / "sentiment_pie.png")
             chart_paths.append(p)
 
-        themes = result.get("recurring_themes", [])
-        p = plot_themes_bar(themes, len(reviews), tmp / "themes_bar.png")
-        if p:
-            chart_paths.append(p)
+            p = plot_rating_bar(None, len(reviews), tmp / "rating_bar.png")
+            if p:
+                chart_paths.append(p)
 
-        praised = result.get("top_praised", [])
-        complaints = result.get("top_complaints", [])
-        p = plot_feature_compare(praised, complaints, len(reviews), tmp / "feature_compare.png")
-        if p:
-            chart_paths.append(p)
+            themes = result.get("recurring_themes", [])
+            p = plot_themes_bar(themes, len(reviews), tmp / "themes_bar.png")
+            if p:
+                chart_paths.append(p)
 
-        # Save
-        out_dir = save(product_name, result, chart_paths)
+            praised = result.get("top_praised", [])
+            complaints = result.get("top_complaints", [])
+            p = plot_feature_compare(praised, complaints, len(reviews), tmp / "feature_compare.png")
+            if p:
+                chart_paths.append(p)
 
-        # Build chart response with base64-encoded PNGs
-        charts_out: list[dict[str, str]] = []
-        for cp in chart_paths:
-            if cp and cp.exists():
-                b64 = base64.b64encode(cp.read_bytes()).decode()
-                charts_out.append({
-                    "name": cp.stem.replace("_", " ").title(),
-                    "url": f"/reports/{out_dir.name}/{cp.name}",
-                    "base64": f"data:image/png;base64,{b64}",
-                })
+            chart_ms = (time.time() - start) * 1000
+            collector.add_tool_call(
+                "chart_generator",
+                {"charts_requested": ["sentiment_pie", "rating_bar", "themes_bar", "feature_compare"]},
+                {"charts_generated": len(chart_paths)},
+                duration_ms=chart_ms,
+            )
 
-        return AnalyzeResponse(
-            product_name=product_name,
-            total_reviews=len(reviews),
-            low_sample_warning=result.get("low_sample_warning", False),
-            analysis=result,
-            charts=charts_out,
-            report_dir=str(out_dir),
-        )
+            # Save
+            out_dir = save(product_name, result, chart_paths)
+            collector.add_thought(f"Report saved to {out_dir}", action="save_report")
 
-    except Exception as exc:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+            # Build chart response with base64-encoded PNGs
+            charts_out: list[dict[str, str]] = []
+            for cp in chart_paths:
+                if cp and cp.exists():
+                    b64 = base64.b64encode(cp.read_bytes()).decode()
+                    charts_out.append({
+                        "name": cp.stem.replace("_", " ").title(),
+                        "url": f"/reports/{out_dir.name}/{cp.name}",
+                        "base64": f"data:image/png;base64,{b64}",
+                    })
+
+            return AnalyzeResponse(
+                product_name=product_name,
+                total_reviews=len(reviews),
+                low_sample_warning=result.get("low_sample_warning", False),
+                analysis=result,
+                charts=charts_out,
+                report_dir=str(out_dir),
+            )
+
+        except Exception as exc:
+            collector.set_error(str(exc))
+            traceback.print_exc()
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 # ── Static files ────────────────────────────────────────────────────
