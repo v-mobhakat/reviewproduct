@@ -1,12 +1,15 @@
 """Scrape a product page for its title and review texts.
 
 Uses requests + BeautifulSoup. No JS rendering (out-of-scope).
+Flipkart support: extracts product info from JSON-LD and reviews
+from the server-rendered /product-reviews/ page.
 """
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -32,6 +35,10 @@ def scrape(url: str) -> dict[str, Any]:
         reviews      : list[str] – list of review body strings
         found        : bool  – True if at least one review was extracted
     """
+    # Flipkart fast-path: JS-rendered pages need special handling
+    if _detect_site(url) == "flipkart":
+        return _scrape_flipkart(url)
+
     resp = requests.get(url, headers=_HEADERS, timeout=10, allow_redirects=True)
     resp.raise_for_status()
 
@@ -68,6 +75,17 @@ def scrape_products(url: str) -> dict[str, Any]:
         products        : list[dict]  – each with name, url, review_hint
         scrape_result   : dict | None – full scrape() result if single product
     """
+    site = _detect_site(url)
+
+    # ── Flipkart ──
+    if site == "flipkart":
+        return _scrape_products_flipkart(url)
+
+    # ── Amazon ──
+    if site == "amazon":
+        return _scrape_products_amazon(url)
+
+    # ── Generic (Magento, WooCommerce, Shopify, Snapdeal, etc.) ──
     resp = requests.get(url, headers=_HEADERS, timeout=15, allow_redirects=True)
     resp.raise_for_status()
 
@@ -76,23 +94,19 @@ def scrape_products(url: str) -> dict[str, Any]:
 
     soup = BeautifulSoup(resp.text, "html.parser")
 
+    # Check JSON-LD first (works for JS-rendered sites like Myntra)
+    ld = _extract_jsonld_product(soup)
+
     # Check if this is a single product page
-    if _is_product_page(soup):
-        page_title = (soup.title.string or "").strip() if soup.title else ""
-        product_name = _extract_product_name(soup, page_title)
-        reviews = _extract_reviews(soup)
-        single = {
-            "product_name": product_name,
-            "page_title": page_title,
-            "reviews": reviews,
-            "found": len(reviews) > 0,
-        }
+    if _is_product_page(soup) or ld:
+        single = scrape(url)
+        product_name = single["product_name"] or "Unknown Product"
         return {
             "is_product_page": True,
             "products": [{
-                "name": product_name or "Unknown Product",
+                "name": product_name,
                 "url": url,
-                "review_hint": f"{len(reviews)} review{'s' if len(reviews) != 1 else ''}",
+                "review_hint": f"{len(single['reviews'])} review{'s' if len(single['reviews']) != 1 else ''}",
             }],
             "scrape_result": single,
         }
@@ -102,6 +116,156 @@ def scrape_products(url: str) -> dict[str, Any]:
     return {
         "is_product_page": False,
         "products": products,
+        "scrape_result": None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Site detection
+# ---------------------------------------------------------------------------
+
+def _detect_site(url: str) -> str:
+    """Return a site key based on the URL hostname."""
+    host = (urlparse(url).hostname or "").lower()
+    if "flipkart.com" in host:
+        return "flipkart"
+    if "amazon." in host:
+        return "amazon"
+    if "myntra.com" in host:
+        return "myntra"
+    if "snapdeal.com" in host:
+        return "snapdeal"
+    if "meesho.com" in host:
+        return "meesho"
+    return "generic"
+
+
+# ---------------------------------------------------------------------------
+# Per-site scrape_products
+# ---------------------------------------------------------------------------
+
+def _scrape_products_flipkart(url: str) -> dict[str, Any]:
+    """Handle Flipkart: product pages (/p/itm), search pages (/search), category pages."""
+    resp = requests.get(url, headers=_HEADERS, timeout=15, allow_redirects=True)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+
+    # Is it a product page? Check URL pattern /p/itm and JSON-LD
+    if "/p/itm" in url:
+        ld = _extract_jsonld_product(soup)
+        if ld:
+            single = _scrape_flipkart(url)
+            return {
+                "is_product_page": True,
+                "products": [{"name": single["product_name"] or "Unknown Product",
+                              "url": url,
+                              "review_hint": f"{len(single['reviews'])} reviews"}],
+                "scrape_result": single,
+            }
+
+    # Search/category page — extract product links
+    products: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    for a in soup.select("a[href*='/p/itm']"):
+        href = a.get("href", "")
+        full_url = urljoin("https://www.flipkart.com", href)
+        # Normalize: strip tracking params, keep pid
+        pid_m = re.search(r"pid=([^&]+)", full_url)
+        key = pid_m.group(1) if pid_m else full_url
+        if key in seen:
+            continue
+
+        # Extract product name — Flipkart embeds it in the link text
+        raw_name = a.get_text(strip=True)
+        # Clean up: remove "Add to Compare" prefix and trailing ratings
+        name = re.sub(r"^Add to Compare", "", raw_name).strip()
+        name = re.split(r"\d+\.\d[\d,]+\s*Rati", name)[0].strip()  # "4.46,170 Rati..."
+        name = re.split(r"\d+\s*Ratings?", name)[0].strip()
+
+        if not name or len(name) < 3:
+            continue
+        if _is_nav_link(name, full_url):
+            continue
+
+        seen.add(key)
+        products.append({"name": name, "url": full_url, "review_hint": ""})
+
+    return {
+        "is_product_page": False,
+        "products": products[:20],
+        "scrape_result": None,
+    }
+
+
+def _scrape_products_amazon(url: str) -> dict[str, Any]:
+    """Handle Amazon: product pages (/dp/), search pages (/s?)."""
+    resp = requests.get(url, headers=_HEADERS, timeout=15, allow_redirects=True)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+
+    # Is it a product page? Check for #productTitle (reliable signal)
+    # Also check URL pattern /dp/ASIN as fallback
+    if soup.select_one("#productTitle") or (re.search(r"/dp/[A-Z0-9]{10}", url) and not re.search(r"/s[?/]", url)):
+        single = scrape(url)
+        return {
+            "is_product_page": True,
+            "products": [{"name": single["product_name"] or "Unknown Product",
+                          "url": url,
+                          "review_hint": f"{len(single['reviews'])} reviews"}],
+            "scrape_result": single,
+        }
+
+    # Search/listing page — extract product links
+    products: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    # Amazon search result cards
+    for card in soup.select("[data-component-type='s-search-result']"):
+        link = card.select_one("h2 a")
+        if not link:
+            continue
+        href = link.get("href", "")
+        full_url = urljoin(url, href)
+
+        # Extract ASIN to deduplicate
+        asin_m = re.search(r"/dp/([A-Z0-9]{10})", full_url)
+        key = asin_m.group(1) if asin_m else full_url
+        if key in seen:
+            continue
+
+        name = link.get_text(strip=True)
+        if not name or len(name) < 10 or _is_meta_text(name):
+            continue
+
+        seen.add(key)
+        # Build clean product URL
+        clean_url = f"https://{urlparse(url).hostname}/dp/{key}" if asin_m else full_url
+        products.append({"name": name, "url": clean_url, "review_hint": ""})
+
+    # Fallback: look for any /dp/ links
+    if not products:
+        for a in soup.select("a[href*='/dp/']"):
+            href = a.get("href", "")
+            full_url = urljoin(url, href)
+            asin_m = re.search(r"/dp/([A-Z0-9]{10})", full_url)
+            if not asin_m:
+                continue
+            key = asin_m.group(1)
+            if key in seen:
+                continue
+
+            name = a.get_text(strip=True)
+            if not name or len(name) < 5 or _is_nav_link(name, full_url):
+                continue
+
+            seen.add(key)
+            clean_url = f"https://{urlparse(url).hostname}/dp/{key}"
+            products.append({"name": name, "url": clean_url, "review_hint": ""})
+
+    return {
+        "is_product_page": False,
+        "products": products[:20],
         "scrape_result": None,
     }
 
@@ -180,6 +344,11 @@ def _extract_product_links(soup: BeautifulSoup, base_url: str) -> list[dict[str,
         # Amazon
         "[data-component-type='s-search-result'] h2 a",
         ".s-result-item h2 a",
+        # Flipkart
+        "a[href*='/p/itm']",
+        # Snapdeal
+        ".product-tuple-listing a.dp-widget-link",
+        ".product-tuple-image a[href*='/product/']",
         # Magento 2
         ".product-item-info .product-item-link",
         ".products-grid .product-item-link",
@@ -269,6 +438,146 @@ def _is_nav_link(name: str, url: str) -> bool:
         "privacy", "terms", "cookie", "subscribe", "newsletter",
     ]
     return any(w in lower for w in skip_words) or len(name) > 200
+
+
+# ---------------------------------------------------------------------------
+# Flipkart support
+# ---------------------------------------------------------------------------
+
+
+def _scrape_flipkart(url: str) -> dict[str, Any]:
+    """Scrape a Flipkart product: JSON-LD for name, /product-reviews/ for text."""
+    resp = requests.get(url, headers=_HEADERS, timeout=15, allow_redirects=True)
+    resp.raise_for_status()
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    page_title = (soup.title.string or "").strip() if soup.title else ""
+
+    # Extract product name + rating from JSON-LD
+    product_name = ""
+    ld = _extract_jsonld_product(soup)
+    if ld:
+        product_name = ld.get("name", "")
+
+    if not product_name:
+        product_name = page_title.split(" Online at")[0].split(" - ")[0].strip()
+
+    # Build reviews page URL
+    # Product URL:  /slug/p/itemId?pid=XXX
+    # Reviews URL:  /slug/product-reviews/itemId?pid=XXX&page=N
+    reviews_url = _flipkart_reviews_url(url)
+    reviews: list[str] = []
+
+    if reviews_url:
+        for page_num in range(1, 4):  # Scrape up to 3 pages (≈30 reviews)
+            page_url = reviews_url + f"&page={page_num}" if "?" in reviews_url else reviews_url + f"?page={page_num}"
+            try:
+                r = requests.get(page_url, headers=_HEADERS, timeout=15)
+                if r.status_code != 200:
+                    break
+                page_reviews = _extract_flipkart_reviews(BeautifulSoup(r.text, "html.parser"))
+                if not page_reviews:
+                    break
+                reviews.extend(page_reviews)
+            except Exception:
+                break
+
+    reviews = _dedupe(reviews)
+
+    return {
+        "product_name": product_name,
+        "page_title": page_title,
+        "reviews": reviews,
+        "found": len(reviews) > 0,
+    }
+
+
+def _flipkart_reviews_url(product_url: str) -> str:
+    """Convert a Flipkart product URL to its reviews page URL.
+
+    Product:  https://www.flipkart.com/slug-here/p/itmXXX?pid=MOBYYY
+    Reviews:  https://www.flipkart.com/slug-here/product-reviews/itmXXX?pid=MOBYYY
+    """
+    parsed = urlparse(product_url)
+    path = parsed.path  # e.g. /vivo-t5x-5g-.../p/itm7da8aa253e72b
+
+    match = re.match(r"^(/.+)/p/(itm\w+)", path)
+    if not match:
+        return ""
+
+    slug, item_id = match.group(1), match.group(2)
+    new_path = f"{slug}/product-reviews/{item_id}"
+
+    # Preserve pid query param
+    pid_match = re.search(r"pid=([^&]+)", product_url)
+    query = f"?pid={pid_match.group(1)}" if pid_match else ""
+
+    return f"https://www.flipkart.com{new_path}{query}"
+
+
+def _extract_flipkart_reviews(soup: BeautifulSoup) -> list[str]:
+    """Extract review texts from a Flipkart /product-reviews/ page."""
+    reviews: list[str] = []
+
+    # Flipkart review body divs: long text leaf divs on the reviews page
+    # They use React Native Web CSS classes like css-146c3p1
+    for div in soup.find_all("div"):
+        text = div.get_text(strip=True)
+        if len(text) < 40 or len(text) > 2000:
+            continue
+
+        # Must be a leaf-ish div (no child divs with substantial text)
+        child_divs = div.find_all("div", recursive=False)
+        if any(len(c.get_text(strip=True)) > 30 for c in child_divs):
+            continue
+
+        # Filter out nav, footer, header junk
+        lower = text.lower()
+        if any(skip in lower for skip in [
+            "flipkart", "sign up", "login", "customer care", "cancellation",
+            "seller", "consumer policy", "privacy", "sitemap", "embassy tech",
+            "fssai", "helpcentre", "advertise", "download app", "notification",
+            "copyright", "grievance",
+        ]):
+            continue
+
+        # Filter out very short rating-only texts like "5 ★"
+        if re.match(r"^\d\s*★?$", text):
+            continue
+
+        # Filter out rating summary rows like "6,170 ratings and 407 reviews1★3642★..."
+        if re.search(r"\d+\s*ratings?\s*and\s*\d+\s*reviews?", lower):
+            continue
+
+        # Filter out "Review for:" variant/option headers
+        if lower.startswith("review for:"):
+            continue
+
+        # Filter out reviewer name/date lines like "Rishabh Singh, Surat3441KVerified..."
+        if re.search(r"verified\s*purchase", lower) and len(text) < 150:
+            continue
+
+        # Filter out lines that are just ratings like "Front Camera 9/10\nBack Camera 7/10..."
+        if text.count("/10") >= 3:
+            continue
+
+        reviews.append(text)
+
+    return reviews
+
+
+def _extract_jsonld_product(soup: BeautifulSoup) -> dict | None:
+    """Extract the first Product JSON-LD block from a page."""
+    for script in soup.select('script[type="application/ld+json"]'):
+        try:
+            data = json.loads(script.string or "")
+        except (json.JSONDecodeError, TypeError):
+            continue
+        items = data if isinstance(data, list) else [data]
+        for item in items:
+            if isinstance(item, dict) and item.get("@type") == "Product":
+                return item
+    return None
 
 
 # ---------------------------------------------------------------------------
